@@ -1,4 +1,11 @@
-# Hydraulic Sim Engine
+# 液压系统仿真框架
+
+> **中文说明**：对管网流量、压力分布、瞬态过程与 PID 控制做建模与求解。
+> 这是早期整理的项目，代码与完整说明保留在下方的英文文档中；属于个人练习，不是量产成果。
+
+---
+
+## 原始说明（英文）
 
 A Python-based hydraulic system simulation framework. Models fluid flow, pressure distribution, and component behavior in closed-loop hydraulic circuits.
 
