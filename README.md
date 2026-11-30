@@ -1,66 +1,101 @@
-# 液压系统仿真框架
+# 液压管网稳态求解
 
-> **中文说明**：对管网流量、压力分布、瞬态过程与 PID 控制做建模与求解。
-> 这是早期整理的项目，代码与完整说明保留在下方的英文文档中；属于个人练习，不是量产成果。
+给定管网拓扑（节点、管段、恒压源、外部负载），求各节点压力与各支路流量。用节点压力法 + Newton-Raphson，同时提供**平方阻力（湍流）**与**线性阻力（层流）**两种模型，用它们互相印证、也互相拆台。
 
----
+写这个项目的由头很具体：液压管路里压降大致按流量平方走，而很多人凭电路直觉会按线性电阻去估分流。这两种假设算出来的流量分配差多少，值得用代码实算一遍，而不是只记结论。
 
-## 原始说明（英文）
+## 物理模型
 
-A Python-based hydraulic system simulation framework. Models fluid flow, pressure distribution, and component behavior in closed-loop hydraulic circuits.
+每条管段连接节点 i、j，压差 `dp = p_i - p_j`，流量 `q_ij`（正表示 i → j）：
 
-## Features
+| 模型 | 压降关系 | 由压差求流量 |
+| --- | --- | --- |
+| 湍流（默认） | `dp = R·q·\|q\|` | `q = sign(dp)·sqrt(\|dp\|/R)` |
+| 层流（对照） | `dp = R·q` | `q = dp/R` |
 
-- **Pipe Network Solver** - Hardy-Cross and Newton-Raphson methods for steady-state flow analysis
-- **Component Library** - Pumps, valves (directional/proportional/relief), cylinders, accumulators, filters
-- **Transient Analysis** - Water hammer / pressure surge simulation using method of characteristics
-- **Cavitation Detection** - Identify regions where pressure drops below vapor pressure
-- **Heat Transfer** - Oil temperature rise, cooler sizing, and thermal equilibrium modeling
-- **PID Controller** - Closed-loop position/pressure/flow control simulation
-- **MATLAB-Style Visualization** - Pressure contours, flow vectors, Bode plots
+每个非恒压节点满足连续性 `Σ_j q_ij = d_i`，其中 `d_i` 是外部注入流量（正=向管网注油、负=从管网抽油，例如液压缸消耗）。恒压节点（泵源、油箱）压力已知，流量由解自动给出，不进方程组。
 
-## Quick Start
+Newton 的雅可比由 `dq/d(dp)` 解析给出：层流是常数 `1/R`，湍流是 `1/(2·sqrt(R·|dp|))`。压差趋近 0 时给导数加下限防止发散，并配步长线搜索：残差不降就把步长减半。
+
+单位：压力 bar、流量 L/min，阻力 R 分别为 `bar/(L/min)²` 与 `bar/(L/min)`。
+
+## 三个算例
+
+| 算例 | 拓扑 | 能验证什么 |
+| --- | --- | --- |
+| `series` | 源 10 bar → R1=0.02 → 中间节点 → R2=0.03 → 油箱 0 bar | 有严格解析解：中间压力 6 bar，湍流流量 `sqrt(200)=14.1421`、层流 200 L/min |
+| `parallel` | 主管 + 两条并联支管 R=0.02 / 0.08 | 分流比只取决于阻力比：湍流 `sqrt(0.08/0.02)=2`、层流 `0.08/0.02=4` |
+| `bridge` | 5 节点、含跨接支路的环网 | 无解析解，靠节点守恒、多初值一致性与收敛历史验证 |
+
+## 结果
+
+由 `python run_cases.py` 实跑生成，写入 `results/cases.json`。
+
+**串联**：两种模型都算出中间节点 6.0000 bar，但流量差了 14 倍——湍流 14.1421 L/min、层流 200.0000 L/min。压力分压比例一样（都按 R1:R2 = 2:3），流量却完全不同。
+
+**并联**：
+
+| 模型 | 中间压力 | 主管流量 | 支管 a | 支管 b | 分流比 |
+| --- | --- | --- | --- | --- | --- |
+| 湍流 | 4.7059 bar | 23.009 | 15.339 | 7.670 | 2.0000 |
+| 层流 | — | 384.615 | 307.692 | 76.923 | 4.0000 |
+
+**桥式环网**（湍流）：节点压力 `[10, 7.345, 7.369, 4.362, 0]` bar，8 次 Newton 迭代收敛，各节点守恒残差小于 `1e-15`。支路流量 `e1=11.521, e2=9.364, e3=-0.693, e4=12.214, e5=8.671, e6=20.885` L/min。
+
+有意思的是跨接支路 `e3` 流量为**负**：节点 2 的压力（7.369 bar）比节点 1（7.345 bar）略高，油在这条桥上是倒着流的。这种细节靠手算很容易漏，也是环网必须联立求解的原因。
+
+同样 10 bar 压差下，环网总供油量湍流 20.88 L/min、层流 282.39 L/min——**差 13.5 倍**。收敛曲线里层流 2 次迭代就到底（线性问题本质是一步解线性方程组），湍流需要 8 次。
+
+## 从结果里读出的东西
+
+- **阻力模型选错，算出来的管网是另一个管网**。同样的 R、同样的压差，线性假设把流量高估一个数量级，分流比也从 2 变成 4。工程上若拿层流公式去选泵和阀，会系统化地选大。
+- **解析解不只是摆设**：串联与并联的解析值被写进单元测试，用来兜住求解器本身——如果 Newton 写错，最先挂的是这两个用例。
+- **环网验证靠守恒而不是「看着合理」**：多组不同初始压力都收敛到同一组解、每个节点残差接近机器精度、源供油量等于回油量，这三条比单看某个压力值可靠得多。
+
+图在 `results/`：`fig_network.png` 是桥式管网的节点压力与支路流向，`fig_convergence.png` 是两种模型的残差收敛曲线。
+
+## 快速开始
 
 ```bash
 pip install -r requirements.txt
-python simulate.py --circuit examples/simple_cylinder.json --duration 10.0
-python simulate.py --circuit examples/double_acting.json --control pid
+
+python -m unittest discover -s tests -v     # 19 个单元测试
+python run_cases.py                          # 复现上面的表格与图
+python examples/demo.py                      # 串联管路的两种模型对照
 ```
 
-## Example Circuit
+作为库使用：
 
-```
-        +--------+
-   Pump-|4/3 DCV +---Cylinder A
-        |        |
-        +---+----+
-            |
-         Relief Valve -- Tank
-```
+```python
+from simulate import Network, Edge, solve
 
-## Project Structure
-
-```
-.
-+-- simulate.py              # Main simulation runner
-+-- network.py               # Pipe network solver
-+-- components/              # Hydraulic component models
-|   +-- pump.py
-|   +-- valve.py
-|   +-- cylinder.py
-|   +-- accumulator.py
-+-- solvers/                 # Numerical solvers
-|   +-- steady_state.py
-|   +-- transient.py
-+-- controllers/
-|   +-- pid.py
-+-- examples/
-|   +-- simple_cylinder.json
-|   +-- double_acting.json
-+-- tests/
-    +-- test_network.py
+net = Network("demo", 3,
+              [Edge("in", 0, 1, 0.02), Edge("out", 1, 2, 0.03)],
+              fixed_pressures={0: 10.0, 2: 0.0},
+              model="turbulent")
+sol = solve(net)
+print(sol.pressures, sol.flows, sol.max_residual)
 ```
 
-## License
+`demands={节点: 流量}` 可以挂外部负载，正为注油、负为抽油；`solve(..., init_pressure=...)` 可换初值检查收敛稳定性。
 
-MIT - see [LICENSE](LICENSE).
+## 目录结构
+
+```
+simulate.py        元件、两种管阻模型、Newton 求解器、三个算例
+run_cases.py       CLI：两组模型对比、解析对照、出图、写 cases.json
+tests/             unittest 测试（含数值梯度校验、解析解、守恒、多初值）
+examples/demo.py   最小调用示例
+results/           运行产物：2 张图 + cases.json
+```
+
+## 适用边界
+
+- 稳态、不可压缩、等温；**不计**管路容性与惯性、油液黏度随温度变化、泵特性曲线、阀的动态响应、局部损失与管道高程。
+- 平方阻力是湍流的常用近似，真实系统还要看雷诺数与管路粗糙度；层流模型在这里主要是作为对照，不是另一个可选的物理真相。
+- 管网规模大时 Newton 每步要解稠密线性方程组，应换成稀疏求解；本项目算例都在 5 节点以内。
+- 算例中的 R 与压力是**为验证方法而设的示意数值**，不是某台设备的实测参数。方案阶段用来校核流量分配逻辑，不能替代专业液压仿真软件。
+
+## 许可
+
+代码采用 MIT 许可。
